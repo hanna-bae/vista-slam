@@ -309,14 +309,12 @@ class OnlineSLAM:
         
         # [STA edge]
         # STA edge는 프런트엔드가 직접 추정한 기본 상대자세 제약이다.
-        # 특히 근거리/중간 baseline에서 안정적으로 작동하는 기본 제약으로 유지한다.
         self.pose_graph_edges.add_edge(node_idx_of_ij[i], node_idx_of_ij[j], sim3_ij, rel_pose_conf_ij, edge_type="sta")
         print_msg(f"[PGO] STA edge added {i}->{j}", color=FontColor.PoseGraphOpt)
 
         # [BEV edge]
         # BEV edge는 long-baseline/loop 구간을 보강하기 위한 "추가 제약"이다.
         # 동일 노드쌍(i, j)에 STA edge + BEV edge를 함께 넣고, PGO가 동시에 최적화한다.
-        # optimizer는 edge 타입을 구분하지 않으므로 두 edge 모두 Sim3 residual로 함께 반영된다.
         if self.use_bev_edge:
             baseline = abs(i - j)
             is_loop_edge = (i - j) > self.neighbor_edge_num

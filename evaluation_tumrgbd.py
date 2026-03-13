@@ -25,8 +25,20 @@ if __name__ == "__main__":
     import torch.backends.cudnn as cudnn
     from vista_slam.utils.slam_utils import FontColor, print_msg
     import tqdm
+    import re
     from colorama import Fore
     print = print_msg
+
+    def _load_rmse_from_eval_results(path):
+        if not os.path.isfile(path):
+            return None
+        try:
+            with open(path) as f:
+                content = f.read()
+            m = re.search(r"'rmse':\s*([\d.]+)", content)
+            return float(m.group(1)) if m else None
+        except Exception:
+            return None
     
     # fix the seed
     seed = cfg.random_seed
@@ -46,7 +58,14 @@ if __name__ == "__main__":
     chamfer = []
 
     for scene_name in scene_names:
-            
+        scene_out_dir = f"{output_folder}/{dataset_name}_{scene_name}"
+        eval_file = os.path.join(scene_out_dir, "evaluation_results.txt")
+        existing_rmse = _load_rmse_from_eval_results(eval_file)
+        if existing_rmse is not None:
+            traj_error.append(existing_rmse)
+            print(f"[SKIP] {scene_name} already done (traj rmse={existing_rmse:.6f})", color=FontColor.EVAL)
+            continue
+
         dataset = SLAM_TUMRGBD(f"{cfg.dataset_folder}/rgbd_dataset_freiburg1_{scene_name}", resolution=(224,224))
         stride = cfg.stride
         slam = OnlineSLAM(

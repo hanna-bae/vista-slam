@@ -5,7 +5,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=str, default="configs/tumrgbd.yaml", help="Path to YAML config file")
-    parser.add_argument("--dataset_folder", type=str, required=True, help="Path to the dataset folder, e.g. '/path/to/tumrgbd'")
+    parser.add_argument("--dataset_folder", type=str, default="/mnt/nfs_shared_data/dataset/tum_rgbd", help="Path to the dataset folder (TUM f2/f3)")
     parser.add_argument("--output", type=str, help="Path to the output folder")
     args = parser.parse_args()
 
@@ -21,11 +21,24 @@ if __name__ == "__main__":
     from vista_slam.slam import OnlineSLAM
     from vista_slam.eval.eval_traj import full_traj_eval
     from vista_slam.datasets.slam_tumrgbd import SLAM_TUMRGBD
+    from vista_slam.bev_pretrained import build_midas_depth_predictor, build_dino_feature_extractor
     import torch.backends.cudnn as cudnn
     from vista_slam.utils.slam_utils import FontColor, print_msg
     import tqdm
+    import re
     from colorama import Fore
     print = print_msg
+
+    def _load_rmse_from_eval_results(path):
+        if not os.path.isfile(path):
+            return None
+        try:
+            with open(path) as f:
+                content = f.read()
+            m = re.search(r"'rmse':\s*([\d.]+)", content)
+            return float(m.group(1)) if m else None
+        except Exception:
+            return None
     
     # fix the seed
     seed = cfg.random_seed
@@ -47,7 +60,14 @@ if __name__ == "__main__":
     chamfer = []
 
     for scene_name in scene_names:
-            
+        scene_out_dir = f"{output_folder}/{dataset_name}_{scene_name}"
+        eval_file = os.path.join(scene_out_dir, "evaluation_results.txt")
+        existing_rmse = _load_rmse_from_eval_results(eval_file)
+        if existing_rmse is not None:
+            traj_error.append(existing_rmse)
+            print(f"[SKIP] {scene_name} already done (traj rmse={existing_rmse:.6f})", color=FontColor.EVAL)
+            continue
+
         dataset = SLAM_TUMRGBD(f"{cfg.dataset_folder}/rgbd_dataset_{scene_name}", resolution=(224,224))
         stride = cfg.stride
         slam = OnlineSLAM(
@@ -68,8 +88,21 @@ if __name__ == "__main__":
             bev_min_baseline=getattr(cfg, 'bev_min_baseline', 10),
             bev_quality_thresh=getattr(cfg, 'bev_quality_thresh', 0.45),
             bev_resolution=getattr(cfg, 'bev_resolution', 0.1),
-            bev_edge_weight=getattr(cfg, 'bev_edge_weight', 0.3)
+            bev_edge_weight=getattr(cfg, 'bev_edge_weight', 0.3),
+            log_bev_debug=getattr(cfg, 'log_bev_debug', False)
         )
+        if getattr(cfg, 'use_bev_edge', False) and getattr(cfg, 'use_bev_pretrained_backbones', True):
+            try:
+                bev_device = torch.device(getattr(cfg, 'bev_backbone_device', str(slam.device)))
+                depth_predictor = build_midas_depth_predictor(bev_device)
+                dino_feature_extractor = build_dino_feature_extractor(bev_device)
+                slam.register_bev_backbones(
+                    depth_predictor=depth_predictor,
+                    dino_feature_extractor=dino_feature_extractor,
+                )
+                print("[BEV] pretrained backbones attached", color=FontColor.INFO)
+            except Exception as e:
+                print(f"[BEV][WARN] failed to attach pretrained backbones: {e}", color=FontColor.WARNING)
         last = len(dataset)
         inputs = list(range(1,last,stride))
 
@@ -147,5 +180,8 @@ if __name__ == "__main__":
 
     print()
     print("avg:", color=FontColor.EVAL)
-    print(f"traj: {sum(traj_error)/len(traj_error)}",color=FontColor.EVAL)
+    avg_rmse = sum(traj_error) / len(traj_error)
+    print(f"traj: {avg_rmse}", color=FontColor.EVAL)
+    with open(os.path.join(output_folder, "avg_traj_rmse.txt"), "w") as f:
+        f.write(f"{avg_rmse}\n")
 

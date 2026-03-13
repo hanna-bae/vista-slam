@@ -13,10 +13,20 @@ class PoseGraphEdges:
     def add_edge(self, i, j, se3_ij, conf_ij, edge_type: str = "unknown"):
         self.edges[self.num_edges] = torch.tensor([i,j])
         self.poses[self.num_edges] = se3_ij
-        self.confs[self.num_edges] = conf_ij
+        if isinstance(conf_ij, torch.Tensor):
+            c = conf_ij.to(self.device).float()
+            if c.numel() == 1 or c.dim() == 0:
+                c = c.expand(7)
+            self.confs[self.num_edges] = c
+        else:
+            self.confs[self.num_edges] = torch.tensor(conf_ij, device=self.device, dtype=torch.float32).expand(7)
         # 디버깅 전용 메타데이터: optimizer는 이 값을 사용하지 않는다.
         self.edge_types.append(edge_type)
-        self.num_edges += 1   
+        self.num_edges += 1
+
+    def scale_edge_conf(self, edge_idx: int, factor: float):
+        """Multiply confidence of an existing edge by factor (for BEV verifier weight modulation)."""
+        self.confs[edge_idx] = self.confs[edge_idx] * factor
 
     def reset(self):
         self.poses = pp.identity_Sim3(self.bs).to(self.device)
