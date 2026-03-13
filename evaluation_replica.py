@@ -63,7 +63,12 @@ if __name__ == "__main__":
             conf_thres=cfg.point_conf_thres, 
             rel_pose_thres=cfg.rel_pose_thres,
             flow_thres=cfg.flow_thres, 
-            pgo_every=cfg.pgo_every
+            pgo_every=cfg.pgo_every,
+            use_bev_edge=getattr(cfg, 'use_bev_edge', True),
+            bev_min_baseline=getattr(cfg, 'bev_min_baseline', 10),
+            bev_quality_thresh=getattr(cfg, 'bev_quality_thresh', 0.45),
+            bev_resolution=getattr(cfg, 'bev_resolution', 0.1),
+            bev_edge_weight=getattr(cfg, 'bev_edge_weight', 0.3)
         )        
         last = len(dataset)
         inputs = list(range(0,last,stride))

@@ -46,6 +46,23 @@ point_conf_thres: 4.2
 # threshold to filter out uncertain relative poses
 rel_pose_thres: 0.75
 
+# BEV 기반 추가 edge 사용 여부 (STA edge는 그대로 유지되고, BEV edge만 추가됨)
+use_bev_edge: True
+# BEV edge를 활성화할 최소 baseline(frame index 차이)
+bev_min_baseline: 10
+# BEV 정합 quality score 임계값
+bev_quality_thresh: 0.45
+# BEV grid 해상도(m/cell)
+bev_resolution: 0.1
+# BEV edge의 정보 가중치 (confs=[w,w,w,w,w,w,w] 형태로 PGO에 전달)
+bev_edge_weight: 0.3
+# BEV 디버그 로그 활성화 여부
+log_bev_debug: True
+# torch.hub 기반 pretrained BEV backbone 사용 여부
+use_bev_pretrained_backbones: True
+# BEV backbone 추론 장치
+bev_backbone_device: cuda
+
 # keyframe selection strategy: "stride" or "flow"
   # "stride": use every x frames as keyframes (used in the paper)
   # "flow": select a new keyframe if the optical flow between the current frame

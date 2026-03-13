@@ -3,6 +3,7 @@ import numpy as np
 from vista_slam.utils.slam_utils import compute_local_pointclouds, FontColor, print_msg
 from colorama import Fore
 from vista_slam.slam import OnlineSLAM
+from vista_slam.bev_pretrained import build_midas_depth_predictor, build_dino_feature_extractor
 import torch.backends.cudnn as cudnn
 import rerun as rr
 from vista_slam.datasets.slam_images_only import SLAM_image_only
@@ -166,8 +167,26 @@ if __name__ == "__main__":
         rel_pose_thres=cfg.rel_pose_thres,
         flow_thres=cfg.flow_thres, 
         pgo_every=cfg.pgo_every,
-        live_mode=True
+        live_mode=True,
+        use_bev_edge=cfg.use_bev_edge,
+        bev_min_baseline=cfg.bev_min_baseline,
+        bev_quality_thresh=cfg.bev_quality_thresh,
+        bev_resolution=cfg.bev_resolution,
+        bev_edge_weight=cfg.bev_edge_weight,
+        log_bev_debug=getattr(cfg, "log_bev_debug", False)
     )
+    if cfg.use_bev_edge and getattr(cfg, "use_bev_pretrained_backbones", True):
+        try:
+            bev_device = torch.device(getattr(cfg, "bev_backbone_device", str(slam.device)))
+            depth_predictor = build_midas_depth_predictor(bev_device)
+            dino_feature_extractor = build_dino_feature_extractor(bev_device)
+            slam.register_bev_backbones(
+                depth_predictor=depth_predictor,
+                dino_feature_extractor=dino_feature_extractor,
+            )
+            print("[BEV] pretrained backbones attached", color=FontColor.INFO)
+        except Exception as e:
+            print(f"[BEV][WARN] failed to attach pretrained backbones: {e}", color=FontColor.WARNING)
     
     if cfg.rerun_vis or cfg.rerun_save:
         rr.init(f"slam",spawn=False)
@@ -241,6 +260,12 @@ if __name__ == "__main__":
     time_dict['total'] = time_dict['total'] + read_data_time
     print(f"Total time spent: {time_dict['total']:.1f} s", color=FontColor.INFO)
     if slam.verbose: print(f"Time spent in each step:{time_dict}", color=FontColor.INFO)
+    if cfg.use_bev_edge:
+        bev_summary = slam.get_bev_summary()
+        print("===== BEV SLAM SUMMARY =====", color=FontColor.INFO)
+        print(f"BEV edges added: {bev_summary['num_bev_edges']}", color=FontColor.INFO)
+        print(f"mean inlier ratio: {bev_summary['mean_inlier_ratio']:.6f}", color=FontColor.INFO)
+        print(f"mean residual: {bev_summary['mean_residual']:.6f}", color=FontColor.INFO)
     
     rr.disconnect()
 

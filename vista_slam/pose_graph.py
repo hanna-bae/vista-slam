@@ -10,16 +10,20 @@ class PoseGraphEdges:
         self.reset()
         self.id_pose_conf = 2.0  # confidence for poses among nodes of the same view
     
-    def add_edge(self,i,j,se3_ij, conf_ij):
+    def add_edge(self, i, j, se3_ij, conf_ij, edge_type: str = "unknown"):
         self.edges[self.num_edges] = torch.tensor([i,j])
         self.poses[self.num_edges] = se3_ij
         self.confs[self.num_edges] = conf_ij
+        # 디버깅 전용 메타데이터: optimizer는 이 값을 사용하지 않는다.
+        self.edge_types.append(edge_type)
         self.num_edges += 1   
 
     def reset(self):
         self.poses = pp.identity_Sim3(self.bs).to(self.device)
         self.edges = -torch.ones(self.bs, 2, dtype=torch.int64).to(self.device)
         self.confs = torch.ones(self.bs, 7).to(self.device)
+        # 각 엣지의 의미를 추적하기 위한 로그성 정보("scale", "sta", "bev")
+        self.edge_types = []
         self.num_edges = 0
 
 class PoseGraphNodes:

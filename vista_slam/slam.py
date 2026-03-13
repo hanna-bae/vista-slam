@@ -11,6 +11,7 @@ from .utils.slam_utils import estimate_intrinsic_from_pts3d, compute_local_point
 from .utils.slam_utils import FontColor, print_msg, suppress_specific_print
 from .flow_tracker import FlowTracker
 from .pose_graph import PoseGraphEdges, PoseGraphNodes, PoseGraphOpt
+from .bev_pose_estimator import BEVPoseEstimator
 from .loop_detector import LoopDetector
 import os
 
@@ -24,16 +25,26 @@ class OnlineSLAM:
                  loop_dist_min:int=40, loop_nms:int=40,
                  loop_cand_thresh_neighbor:int=5,
                  conf_thres:float=4.2, rel_pose_thres:float=0.75, 
-                 flow_thres:float=5.0, pgo_every:int=500, live_mode:bool=False):
+                 flow_thres:float=5.0, pgo_every:int=500, live_mode:bool=False,
+                 use_bev_edge:bool=True, bev_min_baseline:int=10,
+                 bev_quality_thresh:float=0.45, bev_resolution:float=0.1,
+                 bev_edge_weight:float=0.3, log_bev_debug:bool=False):
         self.device = torch.device("cuda")
         self.verbose = verbose
         self.max_view_num = max_view_num
         self.neighbor_edge_num = neighbor_edge_num  # node i connect to all [i-neighbor_edge_num, i+neighbor_edge_num]
         self.loop_edge_num = loop_edge_num      # node i has at most loop_edge_num edges for loop closure
+        self.use_bev_edge = use_bev_edge
+        self.bev_min_baseline = bev_min_baseline
+        self.bev_quality_thresh = bev_quality_thresh
+        self.bev_resolution = bev_resolution
+        self.bev_edge_weight = bev_edge_weight
+        self.log_bev_debug = log_bev_debug
         max_nodes = self.max_view_num*(neighbor_edge_num*2+loop_edge_num) # maximum number of nodes
         scale_edges_num = neighbor_edge_num*2 + loop_edge_num - 1 # edges connected to the first processed node of the view
         pose_edges_num = (neighbor_edge_num*2+loop_edge_num)//2 + 1 # edges between different views
-        max_edges = self.max_view_num*(scale_edges_num+pose_edges_num) # maximum number of edges
+        bev_edges_num = pose_edges_num if self.use_bev_edge else 0  # STA pose edge와 동일 쌍(i, j)에 BEV edge를 추가
+        max_edges = self.max_view_num*(scale_edges_num+pose_edges_num+bev_edges_num) # maximum number of edges
         
         self.conf_thres = conf_thres
         self.rel_pose_thres = rel_pose_thres # relative pose confidence threshold
@@ -54,6 +65,13 @@ class OnlineSLAM:
 
         self.lc_detector = LoopDetector(vocab_path, loop_dist_min, loop_nms, loop_cand_thresh_neighbor)
         self.image_resolution = (224,224)
+        # BEV 추정기:
+        # - depth_predictor: DepthAnythingV3/Metric3D 같은 사전학습 depth 모델 연결 지점
+        # - dino_feature_extractor: DINOv2 사전학습 feature 추출기 연결 지점
+        self.bev_pose_estimator = BEVPoseEstimator(
+            bev_resolution=self.bev_resolution,
+            device=self.device,
+        ) if self.use_bev_edge else None
         
         self.view_num = 0
         self.pgo_every = pgo_every
@@ -72,6 +90,27 @@ class OnlineSLAM:
 
         self.loop_related_views = set()
         self.pgo_window_size = 2*pgo_every
+        self.num_bev_edges = 0
+        self.bev_inlier_ratios = []
+        self.bev_residuals = []
+
+    def register_bev_backbones(self, depth_predictor=None, dino_feature_extractor=None):
+        """
+        BEV 경로에 사용할 사전학습 backbone을 런타임에 연결한다.
+        - depth_predictor: DepthAnythingV3/Metric3D depth 추정 함수
+        - dino_feature_extractor: DINOv2 feature 추출 함수
+        """
+        if self.bev_pose_estimator is None:
+            return
+        if depth_predictor is not None:
+            self.bev_pose_estimator.depth_predictor = depth_predictor
+        if dino_feature_extractor is not None:
+            self.bev_pose_estimator.dino_feature_extractor = dino_feature_extractor
+            self.bev_pose_estimator.feature_model = dino_feature_extractor
+            self.bev_pose_estimator.feature_extractor = dino_feature_extractor
+        if self.log_bev_debug:
+            print("[BEV] depth predictor (runtime):", type(self.bev_pose_estimator.depth_predictor))
+            print("[BEV] feature extractor (runtime):", type(self.bev_pose_estimator.feature_extractor))
 
     def reset(self):
         self.enc_features = []
@@ -91,6 +130,9 @@ class OnlineSLAM:
             "pgo": 0.0,
             "graph_construction": 0.0,
         }
+        self.num_bev_edges = 0
+        self.bev_inlier_ratios = []
+        self.bev_residuals = []
 
     def load_frontend(self, ckpt_path:str):
         frontend = STA()
@@ -187,6 +229,34 @@ class OnlineSLAM:
         decoder_end = time.time()
         self.time_dict['decoder'] += (decoder_end - decoder_start)
         return se3_ij, rel_pose_conf_ij, confs, intri, depths
+
+    def regress_bev_two_views(self, i, j):
+        """
+        BEV 기반 상대자세를 계산한다.
+        - 목적: STA가 약해질 수 있는 long-baseline/loop 상황에서 추가 기하 제약을 제공
+        - 출력: Sim3(j->i), quality score[0,1]
+        """
+        if self.bev_pose_estimator is None:
+            return pp.identity_Sim3(1).to(self.device), 0.0
+        image_i = self.imgs[i]
+        image_j = self.imgs[j]
+        print(f"[BEV] estimating pose between frames: {i} {j}")
+        print("[BEV] input image shape:", tuple(image_i.shape))
+        sim3_bev, quality_score = self.bev_pose_estimator.estimate(image_i, image_j)
+        dbg = self.bev_pose_estimator.last_debug
+        print("[BEV] candidate matches:", dbg.get("registration_points_shape", (0, 3)))
+        inlier_ratio = float(dbg.get("inlier_ratio", 0.0))
+        residual = float(dbg.get("registration_residual", float("inf")))
+        inlier_count = int(round(inlier_ratio * max(int(dbg.get("num_matched_cells", 0)), 0)))
+        print("[BEV] ransac inliers:", inlier_count)
+        print("[BEV] inlier ratio:", inlier_ratio)
+        print("[BEV] registration residual:", residual)
+        return sim3_bev, quality_score
+
+    def _rotation_angle_deg(self, rot_mat: torch.Tensor) -> float:
+        trace = torch.trace(rot_mat)
+        cos_theta = torch.clamp((trace - 1.0) / 2.0, -1.0, 1.0)
+        return float(torch.rad2deg(torch.acos(cos_theta)).item())
         
     def connect_view_i_j(self, i, j):
         assert i > j, f"i should be larger than j, but got i={i}, j={j}"
@@ -208,13 +278,15 @@ class OnlineSLAM:
         node_idx_of_ij = {i:None, j:None}
         view_i_is_new = True
         for v, depth, pcl_conf, v_other in zip([i,j], depths, confs,[j,i]):
-            # adding the node to the pose graph 
+            # pose graph 노드 생성: 각 view pair(i, j) 처리 시, 해당 pair를 대표하는 노드를 추가한다.
             n_idx = self.pose_graph_nodes.add_node(
                             view_id=v, depth=depth, conf=pcl_conf, 
                             intri=intri, connected_view=v_other)
             node_idx_of_ij[v] = n_idx
             
-            # adding scale_edge connecting the first processed node of the view and the new node
+            # [scale edge]
+            # 같은 view 내부 노드 간의 scale 일관성을 유지하기 위한 edge.
+            # 역할: 동일 view에서 생성된 여러 노드의 상대 scale을 묶어 전역 스케일 드리프트를 완화.
             if len(self.pose_graph_nodes.view_to_node[v]) > 1:
                 if v==i: view_i_is_new = False                
                 n_idx_other = self.pose_graph_nodes.view_to_node[v][0]
@@ -228,15 +300,46 @@ class OnlineSLAM:
                 edge_weight = torch.tensor([self.pose_graph_edges.id_pose_conf]*6+[scale_conf]).to(self.device)
                 se3_id = pp.identity_SE3(1).data.to(self.device)
                 sim3 = pp.Sim3(torch.cat([se3_id,scale], dim=1)).to(self.device)
-                self.pose_graph_edges.add_edge(n_idx,n_idx_other, sim3, edge_weight)
+                self.pose_graph_edges.add_edge(n_idx,n_idx_other, sim3, edge_weight, edge_type="scale")
                 self.pose_graph_nodes.poses[n_idx] = self.pose_graph_nodes.poses[n_idx_other] @ sim3
 
         if view_i_is_new:  # only view i could be new, since j < i, which means j is already in the graph
             pose_j = self.pose_graph_nodes.poses[node_idx_of_ij[j]]
             self.pose_graph_nodes.poses[node_idx_of_ij[i]] = pose_j @ sim3_ij
         
-        # adding the pose_edge between the two nodes
-        self.pose_graph_edges.add_edge(node_idx_of_ij[i], node_idx_of_ij[j],sim3_ij, rel_pose_conf_ij)
+        # [STA edge]
+        # STA edge는 프런트엔드가 직접 추정한 기본 상대자세 제약이다.
+        # 특히 근거리/중간 baseline에서 안정적으로 작동하는 기본 제약으로 유지한다.
+        self.pose_graph_edges.add_edge(node_idx_of_ij[i], node_idx_of_ij[j], sim3_ij, rel_pose_conf_ij, edge_type="sta")
+        print_msg(f"[PGO] STA edge added {i}->{j}", color=FontColor.PoseGraphOpt)
+
+        # [BEV edge]
+        # BEV edge는 long-baseline/loop 구간을 보강하기 위한 "추가 제약"이다.
+        # 동일 노드쌍(i, j)에 STA edge + BEV edge를 함께 넣고, PGO가 동시에 최적화한다.
+        # optimizer는 edge 타입을 구분하지 않으므로 두 edge 모두 Sim3 residual로 함께 반영된다.
+        if self.use_bev_edge:
+            baseline = abs(i - j)
+            is_loop_edge = (i - j) > self.neighbor_edge_num
+            if baseline > self.bev_min_baseline or is_loop_edge:
+                bev_sim3_ij, bev_quality = self.regress_bev_two_views(i, j)
+                if bev_quality > self.bev_quality_thresh:
+                    trans_norm = float(torch.norm(bev_sim3_ij.translation()).item())
+                    rot_deg = self._rotation_angle_deg(bev_sim3_ij.rotation().matrix().squeeze(0))
+                    if trans_norm < 0.3 and rot_deg < 3.0:
+                        print("[BEV] edge rejected (baseline too small)")
+                        return None
+                    bev_conf = torch.ones(7, device=self.device, dtype=torch.float32) * self.bev_edge_weight
+                    print("[BEV] adding pose graph edge:", i, j)
+                    print("[BEV] edge weight:", bev_conf)
+                    self.pose_graph_edges.add_edge(node_idx_of_ij[i], node_idx_of_ij[j], bev_sim3_ij, bev_conf, edge_type="bev")
+                    self.num_bev_edges += 1
+                    dbg = self.bev_pose_estimator.last_debug if self.bev_pose_estimator is not None else {}
+                    self.bev_inlier_ratios.append(float(dbg.get("inlier_ratio", 0.0)))
+                    self.bev_residuals.append(float(dbg.get("registration_residual", float("inf"))))
+                    print_msg(
+                        f"[PGO] BEV edge added {i}->{j} baseline={baseline} quality={bev_quality:.3f}",
+                        color=FontColor.PoseGraphOpt
+                    )
 
         return True
 
@@ -335,6 +438,29 @@ class OnlineSLAM:
             view_graph[v] = neighbors
         return view_graph
 
+    def get_typed_view_edges(self):
+        """
+        포즈 그래프 edge를 view 단위로 변환해 반환한다.
+        - src_views[k] -> dst_views[k]가 edge_types[k] 타입 edge
+        - 동일 view 내부(scale) edge도 포함되며, 시각화 단계에서 필요시 필터링한다.
+        """
+        src_views = []
+        dst_views = []
+        edge_types = []
+        n_edges = self.pose_graph_edges.num_edges
+        for e_idx in range(n_edges):
+            src_node = int(self.pose_graph_edges.edges[e_idx, 0].item())
+            dst_node = int(self.pose_graph_edges.edges[e_idx, 1].item())
+            src_view = int(self.pose_graph_nodes.node_to_view[src_node])
+            dst_view = int(self.pose_graph_nodes.node_to_view[dst_node])
+            src_views.append(src_view)
+            dst_views.append(dst_view)
+            if e_idx < len(self.pose_graph_edges.edge_types):
+                edge_types.append(self.pose_graph_edges.edge_types[e_idx])
+            else:
+                edge_types.append("unknown")
+        return src_views, dst_views, edge_types
+
     def save_data_all(self, output_folder, 
                   save_view_graph=True, traj_name_postfix=None,
                   save_poses=True, save_images=True, save_scales=True,
@@ -350,6 +476,13 @@ class OnlineSLAM:
             np.savez(view_graph_save_path, 
                      view_graph=view_graph, loop_min_dist=self.lc_detector.loop_dist_min,
                      view_names=self.view_names)
+            src_views, dst_views, edge_types = self.get_typed_view_edges()
+            np.savez(
+                f"{output_folder}/typed_edges.npz",
+                src_views=np.array(src_views, dtype=np.int32),
+                dst_views=np.array(dst_views, dtype=np.int32),
+                edge_types=np.array(edge_types, dtype=object),
+            )
         poses = []
         depths = []
         scales = []
@@ -445,3 +578,12 @@ class OnlineSLAM:
         total_time = sum(time_dict.values())
         time_dict['total'] = total_time
         return time_dict
+
+    def get_bev_summary(self):
+        mean_inlier = float(np.mean(self.bev_inlier_ratios)) if len(self.bev_inlier_ratios) > 0 else 0.0
+        mean_residual = float(np.mean(self.bev_residuals)) if len(self.bev_residuals) > 0 else float("inf")
+        return {
+            "num_bev_edges": int(self.num_bev_edges),
+            "mean_inlier_ratio": mean_inlier,
+            "mean_residual": mean_residual,
+        }
