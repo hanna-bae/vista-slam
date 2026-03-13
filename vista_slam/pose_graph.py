@@ -17,6 +17,9 @@ class PoseGraphEdges:
         # 디버깅 전용 메타데이터: optimizer는 이 값을 사용하지 않는다.
         self.edge_types.append(edge_type)
         self.num_edges += 1   
+    
+    def scale_edge_conf(self, edge_idx, factor):
+        self.confs[edge_idx] *= factor
 
     def reset(self):
         self.poses = pp.identity_Sim3(self.bs).to(self.device)

@@ -444,16 +444,27 @@ class BEVPoseEstimator:
     def _sim3_from_similarity_matrix(self, sim_mat: torch.Tensor) -> pp.LieTensor:
         """
         [4,4] similarity matrix(상단 3x3은 scale*R)를 pypose Sim3로 변환한다.
+        R이 수치 오차로 직교가 아니면 SVD로 nearest orthogonal로 투영해 mat2SE3 오류를 방지한다.
         """
         A = sim_mat[:3, :3]
         t = sim_mat[:3, 3]
         scale = torch.det(A).abs().pow(1.0 / 3.0)
         R = A / (scale + 1e-12)
+        # R을 직교행렬로 투영 (SVD: R = U @ S @ V^T → R_orth = U @ V^T, det=1 보정)
+        try:
+            U, _, Vh = torch.linalg.svd(R.unsqueeze(0))
+            R = (U @ Vh).squeeze(0)
+            if torch.det(R) < 0:
+                U_ = U.clone()
+                U_[0, :, -1] *= -1
+                R = (U_ @ Vh).squeeze(0)
+        except Exception:
+            R = torch.eye(3, dtype=torch.float32, device=sim_mat.device)
 
         T = torch.eye(4, dtype=torch.float32, device=sim_mat.device).unsqueeze(0)
         T[0, :3, :3] = R
         T[0, :3, 3] = t
-        se3 = pp.mat2SE3(T, atol=1e-6).data
+        se3 = pp.mat2SE3(T, atol=1e-5).data
         sim3 = pp.Sim3(torch.cat([se3, scale.reshape(1, 1)], dim=1)).to(self.device)
         return sim3
 
@@ -501,7 +512,12 @@ class BEVPoseEstimator:
         residual = float(torch.sqrt((err ** 2).mean()).item())
         inlier_ratio = float((err < self.ransac_inlier_thresh).float().mean().item())
 
-        sim3 = self._sim3_from_similarity_matrix(refined_model)
+        try:
+            sim3 = self._sim3_from_similarity_matrix(refined_model)
+        except (ValueError, RuntimeError):
+            # mat2SE3 실패 시 identity + 나쁜 품질 반환 → BEV edge 추가 스킵
+            sim3 = pp.Sim3(torch.tensor([[0, 0, 0, 0, 0, 0, 1]], dtype=torch.float32, device=self.device))
+            residual, inlier_ratio = 1e6, 0.0
         return sim3, residual, inlier_ratio
 
     def _umeyama_sim3(self, src_pts: np.ndarray, dst_pts: np.ndarray):
