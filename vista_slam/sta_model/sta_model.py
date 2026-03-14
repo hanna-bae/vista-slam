@@ -21,6 +21,295 @@ from ..utils.misc import freeze_all_params, transpose_to_landscape
 inf = float('inf')
 
 
+# ---------------------------------------------------------------------------
+# BEV head helpers
+# ---------------------------------------------------------------------------
+
+class CrossAttentionBlock(nn.Module):
+    """Single Transformer cross-attention block.
+
+    query: [B, Q, C]   (BEV queries)
+    kv:    [B, N, C]   (image tokens)
+    output: [B, Q, C]
+    """
+
+    def __init__(self, dim: int, num_heads: int, mlp_ratio: float = 4.0):
+        super().__init__()
+        # Pick largest divisor of dim that is ≤ num_heads and ≥ 1
+        safe_heads = num_heads
+        while dim % safe_heads != 0 and safe_heads > 1:
+            safe_heads -= 1
+        self.attn = nn.MultiheadAttention(dim, safe_heads, batch_first=True)
+        self.norm_q = nn.LayerNorm(dim)
+        self.norm_kv = nn.LayerNorm(dim)
+        hidden = int(dim * mlp_ratio)
+        self.ffn = nn.Sequential(
+            nn.LayerNorm(dim),
+            nn.Linear(dim, hidden),
+            nn.GELU(),
+            nn.Linear(hidden, dim),
+        )
+
+    def forward(self, query: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+        # cross-attention: BEV queries attend to image tokens
+        q = self.norm_q(query)
+        k = v = self.norm_kv(kv)
+        attn_out, _ = self.attn(q, k, v)
+        query = query + attn_out          # residual
+        query = query + self.ffn(query)   # FFN residual
+        return query
+
+
+class AttentionBEVHead(nn.Module):
+    """Geometry-conditioned BEV descriptor head.
+
+    Converts frozen STA decoder latent tokens + pointmap into a
+    [B, out_dim, bev_res, bev_res] BEV feature map.
+
+    Pipeline:
+      1. Pool image tokens into BEV cells via pointmap projection  →  geometric context
+      2. Init BEV queries = learned embeds + linear(pooled context)
+      3. Refine through num_deform_layers cross-attention blocks
+         (key/value = image tokens; query = BEV features)
+      4. Project from in_dim → out_dim and reshape to spatial grid
+
+    Args:
+        in_dim:  decoder token dimension (C).  Default: 768.
+        out_dim: output BEV descriptor channels. Default: 64.
+        bev_res: BEV grid resolution (bev_res × bev_res cells).
+        range_x: (x_min, x_max) in camera coords (left-right axis).
+        range_z: (z_min, z_max) in camera coords (depth axis).
+        num_deform_layers: number of cross-attention blocks.
+        num_deform_points: reserved for future sparse sampling; stored as config only.
+    """
+
+    def __init__(
+        self,
+        in_dim: int = 768,
+        out_dim: int = 64,
+        bev_res: int = 128,
+        range_x: tuple = (-1.5, 1.5),
+        range_z: tuple = (-1.0, 2.0),
+        num_deform_layers: int = 4,
+        num_deform_points: int = 4,
+    ):
+        super().__init__()
+        self.in_dim = in_dim
+        self.out_dim = out_dim
+        self.bev_res = bev_res
+        self.num_deform_layers = num_deform_layers
+        # num_deform_points: reserved for future sparse pointmap sampling extension
+        self.num_deform_points = num_deform_points
+
+        # ---- learned BEV query embeddings [1, Q, C] ----
+        Q = bev_res * bev_res
+        self.bev_queries = nn.Parameter(torch.randn(1, Q, in_dim) * 0.02)
+
+        # ---- project pooled geometric context into query space ----
+        self.geo_proj = nn.Linear(in_dim, in_dim)
+
+        # ---- cross-attention blocks ----
+        self.ca_blocks = nn.ModuleList([
+            CrossAttentionBlock(in_dim, num_heads=8)
+            for _ in range(num_deform_layers)
+        ])
+
+        # ---- final projection in_dim → out_dim ----
+        self.out_proj = nn.Linear(in_dim, out_dim)
+
+        # ---- BEV grid buffer (created now, can be updated via set_bev_range) ----
+        self._range_x = range_x
+        self._range_z = range_z
+        self._create_bev_grid(range_x, range_z)
+
+    # ------------------------------------------------------------------
+    # BEV grid creation
+    # ------------------------------------------------------------------
+
+    def _create_bev_grid(self, range_x: tuple, range_z: tuple):
+        """Build BEV cell-centre grid over the X-Z plane.
+
+        Grid layout:
+          X axis (index 0): left-right in camera coords
+          Z axis (index 1): depth, *flipped* so that near=bottom in top-down view
+
+        Registers:
+          bev_grid   [bev_res, bev_res, 2]   cell centres (x, z) for each cell
+          bev_coords [Q, 2]                  flattened (x, z) pairs, Q = bev_res²
+        """
+        R = self.bev_res
+        xs = torch.linspace(range_x[0], range_x[1], R)   # [R]
+        zs = torch.linspace(range_z[0], range_z[1], R)   # [R]
+        zs = torch.flip(zs, dims=[0])                     # flip: far=top, near=bottom
+
+        # grid[i, j] = (x_i, z_j),  shape [R, R, 2]
+        grid_x, grid_z = torch.meshgrid(xs, zs, indexing='ij')
+        grid = torch.stack([grid_x, grid_z], dim=-1)      # [R, R, 2]
+
+        self.register_buffer('bev_grid', grid)             # [R, R, 2]
+        self.register_buffer('bev_coords', grid.reshape(-1, 2))  # [Q, 2]
+        self._range_x = range_x
+        self._range_z = range_z
+
+    def set_bev_range(self, range_x: tuple, range_z: tuple):
+        """Recreate BEV grid with new coordinate ranges (preserves device)."""
+        self._create_bev_grid(range_x, range_z)
+        # move newly registered buffers to the same device as existing params
+        device = self.bev_queries.device
+        self.bev_grid = self.bev_grid.to(device)
+        self.bev_coords = self.bev_coords.to(device)
+
+    # ------------------------------------------------------------------
+    # BEV pooling from pointmap
+    # ------------------------------------------------------------------
+
+    @torch.no_grad()
+    def _pool_tokens_into_bev(
+        self,
+        tokens: torch.Tensor,    # [B, H*W, C]
+        pts_hw: torch.Tensor,    # [B, H, W, 3]  camera-coord points
+    ):
+        """Scatter-add image tokens into BEV bins using pointmap projection.
+
+        Returns:
+            pooled [B, Q, C]    mean-pooled token per BEV cell (0 for empty cells)
+            counts [B, Q]       number of valid points per cell
+        """
+        B, HW, C = tokens.shape
+        R = self.bev_res
+        Q = R * R
+        device = tokens.device
+
+        x_min, x_max = self._range_x
+        z_min, z_max = self._range_z
+
+        pts_flat = pts_hw.reshape(B, HW, 3)   # [B, HW, 3]
+        px = pts_flat[..., 0]                  # [B, HW]  left-right
+        pz = pts_flat[..., 2]                  # [B, HW]  depth
+
+        # Validity mask: finite + within BEV range
+        valid = (
+            torch.isfinite(px) & torch.isfinite(pz) &
+            (px >= x_min) & (px <= x_max) &
+            (pz >= z_min) & (pz <= z_max)
+        )  # [B, HW]
+
+        # Map to integer BEV indices in [0, R-1]
+        ix = ((px - x_min) / (x_max - x_min + 1e-8) * (R - 1)).long().clamp(0, R - 1)
+        iz = ((pz - z_min) / (z_max - z_min + 1e-8) * (R - 1)).long().clamp(0, R - 1)
+        # Flatten 2-D BEV index: row = ix, col = iz
+        flat_idx = ix * R + iz   # [B, HW]
+
+        pooled = torch.zeros(B, Q, C, device=device, dtype=tokens.dtype)
+        counts = torch.zeros(B, Q, device=device, dtype=tokens.dtype)
+
+        for b in range(B):
+            v = valid[b]                          # [HW]
+            idx = flat_idx[b][v]                  # [K]
+            tok = tokens[b][v]                    # [K, C]
+            cnt = torch.ones(idx.shape[0], device=device, dtype=tokens.dtype)
+            # scatter_add needs index expanded to match tok shape
+            pooled[b].scatter_add_(0, idx.unsqueeze(1).expand(-1, C), tok)
+            counts[b].scatter_add_(0, idx, cnt)
+
+        pooled = pooled / counts.unsqueeze(-1).clamp_min(1.0)   # mean pooling
+        return pooled, counts.reshape(B, R, R)
+
+    # ------------------------------------------------------------------
+    # Forward
+    # ------------------------------------------------------------------
+
+    def forward(
+        self,
+        dec_tokens: torch.Tensor,   # [B, N, C]  STA decoder tokens
+        pointmap: torch.Tensor,     # [B, H, W, 3] or [B, 3, H, W]
+        image_hw=None,              # optional (H, W) if needed
+        return_debug: bool = False,
+    ):
+        """
+        Args:
+            dec_tokens: [B, N, C] where N = H*W or H*W+1 (with CLS).
+            pointmap:   [B, H, W, 3] or [B, 3, H, W].
+            image_hw:   (H, W) tuple; inferred from pointmap if None.
+            return_debug: if True return (bev_feat, debug_dict).
+
+        Returns:
+            bev_feat: [B, out_dim, bev_res, bev_res]
+            debug_dict (only when return_debug=True)
+        """
+        B = dec_tokens.shape[0]
+        R = self.bev_res
+
+        # ---- normalise pointmap to [B, H, W, 3] ----
+        if pointmap.dim() == 4 and pointmap.shape[1] == 3:
+            # [B, 3, H, W] → [B, H, W, 3]
+            pointmap = pointmap.permute(0, 2, 3, 1).contiguous()
+        # pointmap is now [B, H, W, 3]
+
+        H_pm, W_pm = pointmap.shape[1], pointmap.shape[2]
+        if image_hw is not None:
+            H, W = image_hw
+        else:
+            H, W = H_pm, W_pm
+
+        HW = H * W
+        N = dec_tokens.shape[1]
+
+        # ---- handle optional CLS token ----
+        if N == HW + 1:
+            # first token is CLS (pose token in STA); drop it
+            tokens = dec_tokens[:, 1:, :]   # [B, HW, C]
+            token_has_cls = True
+        elif N == HW:
+            tokens = dec_tokens              # [B, HW, C]
+            token_has_cls = False
+        else:
+            raise ValueError(
+                f"AttentionBEVHead: token count {N} does not match HW={HW} or HW+1={HW+1}. "
+                f"Check image_hw or dec_tokens shape."
+            )
+
+        # ---- BEV geometric pooling ----
+        # Resize pointmap to match token grid if shapes differ
+        pts_hw = pointmap
+        if H_pm != H or W_pm != W:
+            # bilinear resize: [B, H_pm, W_pm, 3] → [B, H, W, 3]
+            pts_hw = torch.nn.functional.interpolate(
+                pointmap.permute(0, 3, 1, 2).float(),
+                size=(H, W), mode='bilinear', align_corners=False
+            ).permute(0, 2, 3, 1)
+
+        pooled, bev_counts = self._pool_tokens_into_bev(tokens, pts_hw)
+        # pooled: [B, Q, C],   bev_counts: [B, R, R]
+
+        # ---- BEV query initialisation ----
+        # learned queries + projected geometric context
+        bev_q = self.bev_queries.expand(B, -1, -1)          # [B, Q, C]
+        bev_q = bev_q + self.geo_proj(pooled)                # add geometric bias
+
+        # ---- cross-attention refinement ----
+        for blk in self.ca_blocks:
+            bev_q = blk(bev_q, tokens)                       # [B, Q, C]
+
+        # ---- output projection + reshape ----
+        bev_feat = self.out_proj(bev_q)                      # [B, Q, out_dim]
+        bev_feat = bev_feat.permute(0, 2, 1).reshape(B, self.out_dim, R, R)  # [B, C_out, R, R]
+
+        if return_debug:
+            valid_ratio = float((bev_counts > 0).float().mean().item())
+            debug = {
+                'bev_counts': bev_counts,                    # [B, R, R]
+                'valid_ratio': valid_ratio,
+                'num_valid_points': int((bev_counts > 0).sum().item()),
+                'token_has_cls': token_has_cls,
+                'pooled_feat_norm_mean': float(pooled.norm(dim=-1).mean().item()),
+            }
+            return bev_feat, debug
+
+        return bev_feat
+
+
+# ---------------------------------------------------------------------------
 
 
 class SymmetricTwoViewAssociation(nn.Module):
@@ -73,6 +362,9 @@ class SymmetricTwoViewAssociation(nn.Module):
         self.set_freeze(freeze)
         
         self.dec_embed_dim = dec_embed_dim
+
+        # BEV descriptor head (frozen STA tokens + pointmap → BEV feature map)
+        self.bev_head = AttentionBEVHead(in_dim=dec_embed_dim, out_dim=64, bev_res=128)
 
     def _set_patch_embed(self, patch_embed_cls, img_size=224, patch_size=16, 
                          enc_embed_dim=768):
