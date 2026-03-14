@@ -1,0 +1,36 @@
+# KITTI Odometry evaluation config
+# KITTI 시퀀스는 보통 1000~4500 프레임. keyframe 수는 아래처럼 정해짐:
+#   keyframe 인덱스 = range(1, N, stride)  (stride마다 한 장)
+#   개수가 max_view_num 초과하면 → 전체 구간에서 균등하게 max_view_num개만 사용
+# 예: N=4541, stride=3 → 1499개 → 400 초과 → 0~4540 구간에서 균등 400장만 사용
+device: "cuda"
+verbose: False
+rerun_vis: False
+rerun_url: rerun+http://127.0.0.1:9876/proxy
+rerun_save: False
+
+output_dir: output/kitti
+
+STA_pretrain_path: pretrains/frontend_sta_weights.pth
+vocab_path: pretrains/ORBvoc.txt
+
+random_seed: 43
+# 최대 keyframe 수. 긴 시퀀스(예: 4500장)는 이 수만큼만 균등 샘플링됨. 메모리/속도 조절용.
+# KITTI 최대 4661프레임 전체 사용 시: 노드 수 ≈ 10*N → max_view_num >= 46610/9 ≈ 5180. 여유 있게 5500.
+max_view_num: 5500
+
+neighbor_edge_num: 3
+loop_edge_num: 2
+loop_dist_min: 40
+loop_nms: 40
+loop_cand_thresh_neighbor: 5
+
+point_conf_thres: 4.2
+rel_pose_thres: 0.75
+
+keyframe_detection: "stride"
+# stride=3 → 약 3장마다 1 keyframe. 1000장이면 ~333 keyframes, 4500장이면 ~1499 → max_view_num으로 400으로 제한
+stride: 1
+flow_thres: 5.0
+
+pgo_every: 200

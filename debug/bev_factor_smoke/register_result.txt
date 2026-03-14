@@ -1,0 +1,14 @@
+=== BEVFactorSystem SE(2) Registration Results ===
+
+[Test A] Self-registration (expected dx=0, dz=0, dyaw=0)
+  dx=0.0000 m  dz=0.0000 m  dyaw=-0.00 deg  conf=1.0000
+
+[Test B] Synthetic translation
+  GT:  dx=1.5000 m  dz=2.5000 m  dyaw=0.00 deg
+  EST: dx=1.5004 m  dz=2.3959 m  dyaw=1.00 deg  conf=1.0040
+  ERR: dx=0.0004 m  dz=0.1041 m
+
+[Test C] Synthetic rotation
+  GT:  dx=0.0000 m  dz=0.0000 m  dyaw=5.00 deg
+  EST: dx=0.0089 m  dz=-0.0063 m  dyaw=5.00 deg  conf=0.9699
+  ERR: dyaw=0.00 deg
