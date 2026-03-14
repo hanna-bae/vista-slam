@@ -28,13 +28,15 @@ class OnlineSLAM:
                  flow_thres:float=5.0, pgo_every:int=500, live_mode:bool=False,
                  use_bev_edge:bool=True, bev_min_baseline:int=10,
                  bev_quality_thresh:float=0.45, bev_resolution:float=0.1,
-                 bev_edge_weight:float=0.3, log_bev_debug:bool=False):
+                 bev_edge_weight:float=0.3, log_bev_debug:bool=False,
+                 bev_as_verifier_only:bool=False):
         self.device = torch.device("cuda")
         self.verbose = verbose
         self.max_view_num = max_view_num
         self.neighbor_edge_num = neighbor_edge_num  # node i connect to all [i-neighbor_edge_num, i+neighbor_edge_num]
         self.loop_edge_num = loop_edge_num      # node i has at most loop_edge_num edges for loop closure
         self.use_bev_edge = use_bev_edge
+        self.bev_as_verifier_only = bev_as_verifier_only  # v2: BEV only modulates STA weight, no extra BEV edge
         self.bev_min_baseline = bev_min_baseline
         self.bev_quality_thresh = bev_quality_thresh
         self.bev_resolution = bev_resolution
@@ -43,8 +45,8 @@ class OnlineSLAM:
         max_nodes = self.max_view_num*(neighbor_edge_num*2+loop_edge_num) # maximum number of nodes
         scale_edges_num = neighbor_edge_num*2 + loop_edge_num - 1 # edges connected to the first processed node of the view
         pose_edges_num = (neighbor_edge_num*2+loop_edge_num)//2 + 1 # edges between different views
-        #bev_edges_num = pose_edges_num if self.use_bev_edge else 0  # STA pose edge와 동일 쌍(i, j)에 BEV edge를 추가
-        max_edges = self.max_view_num*(scale_edges_num+pose_edges_num) # maximum number of edges
+        bev_edges_num = 0 if bev_as_verifier_only else (pose_edges_num if self.use_bev_edge else 0)
+        max_edges = self.max_view_num*(scale_edges_num+pose_edges_num+bev_edges_num) # maximum number of edges
         
         self.conf_thres = conf_thres
         self.rel_pose_thres = rel_pose_thres # relative pose confidence threshold
@@ -308,45 +310,58 @@ class OnlineSLAM:
             self.pose_graph_nodes.poses[node_idx_of_ij[i]] = pose_j @ sim3_ij
         
         # [STA edge]
-        # STA edge는 프런트엔드가 직접 추정한 기본 상대자세 제약이다.
-        # 특히 근거리/중간 baseline에서 안정적으로 작동하는 기본 제약으로 유지한다.
-               self.pose_graph_edges.add_edge(node_idx_of_ij[i], node_idx_of_ij[j], sim3_ij, rel_pose_conf_ij, edge_type="sta")
-        print_msg(f"[PGO] STA edge added {i}->{j}", color=FontColor.PoseGraphOpt)
-
-        # [BEV edge]
-        # BEV edge는 long-baseline/loop 구간을 보강하기 위한 "추가 제약"이다.
-        # 동일 노드쌍(i, j)에 STA edge + BEV edge를 함께 넣고, PGO가 동시에 최적화한다.
-          self.pose_graph_edges.add_edge(node_idx_of_ij[i], node_idx_of_ij[j], sim3_ij, rel_pose_conf_ij, edge_type="sta")
+        self.pose_graph_edges.add_edge(node_idx_of_ij[i], node_idx_of_ij[j], sim3_ij, rel_pose_conf_ij, edge_type="sta")
         sta_edge_idx = self.pose_graph_edges.num_edges - 1
         print_msg(f"[PGO] STA edge added {i}->{j}", color=FontColor.PoseGraphOpt)
 
-        # [BEV pose consistency verifier] — 새 edge 추가 없음, 기존 STA edge weight만 변조
-        if self.use_bev_edge:
-            baseline = abs(i - j)
-            is_loop_edge = (i - j) > self.neighbor_edge_num
-            if baseline > self.bev_min_baseline or is_loop_edge:
-                bev_sim3_ij, bev_quality = self.regress_bev_two_views(i, j)
-                if bev_quality > self.bev_quality_thresh:
-                    delta_T = sim3_ij.Inv() @ bev_sim3_ij
-                    translation_error = float(torch.norm(delta_T.translation()).item())
-                    rotation_error = self._rotation_angle_deg(delta_T.rotation().matrix().squeeze(0))
+        if not self.use_bev_edge:
+            return True
+
+        baseline = abs(i - j)
+        is_loop_edge = (i - j) > self.neighbor_edge_num
+        if baseline <= self.bev_min_baseline and not is_loop_edge:
+            return True
+
+        bev_sim3_ij, bev_quality = self.regress_bev_two_views(i, j)
+
+        if self.bev_as_verifier_only:
+            # [v2] BEV pose consistency verifier — 새 edge 없음, STA edge weight만 변조
+            if bev_quality > self.bev_quality_thresh:
+                delta_T = sim3_ij.Inv() @ bev_sim3_ij
+                translation_error = float(torch.norm(delta_T.translation()).item())
+                rotation_error = self._rotation_angle_deg(delta_T.rotation().matrix().squeeze(0))
+                if self.log_bev_debug:
                     print("[BEV] pose consistency check")
-                    print("translation error:", translation_error)
-                    print("rotation error:", rotation_error)
-                    print("STA pose:", sim3_ij)
-                    print("BEV pose:", bev_sim3_ij)
-                    w = float(torch.norm(rel_pose_conf_ij).item()) if torch.is_tensor(rel_pose_conf_ij) else float(rel_pose_conf_ij)
-                    if translation_error < 0.2 and rotation_error < 5.0:
-                        factor = 1.5
+                    print("translation error:", translation_error, "rotation error:", rotation_error)
+                w = float(torch.norm(rel_pose_conf_ij).item()) if torch.is_tensor(rel_pose_conf_ij) else float(rel_pose_conf_ij)
+                if translation_error < 0.2 and rotation_error < 5.0:
+                    factor = 1.5
+                    if self.log_bev_debug:
                         print("[BEV] pose agreement → weight increased")
-                    elif translation_error > 0.5 or rotation_error > 10.0:
-                        factor = 0.5
+                elif translation_error > 0.5 or rotation_error > 10.0:
+                    factor = 0.5
+                    if self.log_bev_debug:
                         print("[BEV] pose disagreement → weight reduced")
-                    else:
-                        factor = 1.0
+                else:
+                    factor = 1.0
+                    if self.log_bev_debug:
                         print("[BEV] neutral")
-                    self.pose_graph_edges.scale_edge_conf(sta_edge_idx, factor)
+                self.pose_graph_edges.scale_edge_conf(sta_edge_idx, factor)
+                if self.log_bev_debug:
                     print("final edge weight:", w * factor)
+        else:
+            # [v1] BEV edge — 동일 쌍(i,j)에 BEV 제약 추가
+            if bev_quality > self.bev_quality_thresh:
+                bev_conf = torch.tensor(
+                    [self.bev_edge_weight] * 6 + [1.0],
+                    dtype=torch.float32, device=self.device
+                )
+                self.pose_graph_edges.add_edge(node_idx_of_ij[i], node_idx_of_ij[j], bev_sim3_ij, bev_conf, edge_type="bev")
+                self.num_bev_edges += 1
+                if hasattr(self.bev_pose_estimator, "last_debug"):
+                    dbg = self.bev_pose_estimator.last_debug
+                    self.bev_inlier_ratios.append(float(dbg.get("inlier_ratio", 0.0)))
+                    self.bev_residuals.append(float(dbg.get("registration_residual", float("inf"))))
         return True
 
 

@@ -13,6 +13,14 @@ class PoseGraphEdges:
     def add_edge(self, i, j, se3_ij, conf_ij, edge_type: str = "unknown"):
         self.edges[self.num_edges] = torch.tensor([i,j])
         self.poses[self.num_edges] = se3_ij
+        if isinstance(conf_ij, torch.Tensor) and conf_ij.numel() == 7 and conf_ij.dim() == 1:
+            pass
+        elif isinstance(conf_ij, torch.Tensor) and conf_ij.numel() == 1:
+            c = float(conf_ij.item())
+            conf_ij = torch.tensor([c] * 6 + [1.0], dtype=torch.float32, device=se3_ij.device)
+        elif isinstance(conf_ij, (int, float)):
+            c = float(conf_ij)
+            conf_ij = torch.tensor([c] * 6 + [1.0], dtype=torch.float32, device=se3_ij.device)
         self.confs[self.num_edges] = conf_ij
         # 디버깅 전용 메타데이터: optimizer는 이 값을 사용하지 않는다.
         self.edge_types.append(edge_type)

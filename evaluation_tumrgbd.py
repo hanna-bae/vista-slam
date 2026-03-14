@@ -68,7 +68,8 @@ if __name__ == "__main__":
             bev_quality_thresh=getattr(cfg, 'bev_quality_thresh', 0.45),
             bev_resolution=getattr(cfg, 'bev_resolution', 0.1),
             bev_edge_weight=getattr(cfg, 'bev_edge_weight', 0.3),
-            log_bev_debug=getattr(cfg, 'log_bev_debug', False)
+            log_bev_debug=getattr(cfg, 'log_bev_debug', False),
+            bev_as_verifier_only=getattr(cfg, 'bev_as_verifier_only', False)
         )
         if getattr(cfg, 'use_bev_edge', False) and getattr(cfg, 'use_bev_pretrained_backbones', True):
             try:

@@ -68,7 +68,8 @@ if __name__ == "__main__":
             bev_min_baseline=getattr(cfg, 'bev_min_baseline', 10),
             bev_quality_thresh=getattr(cfg, 'bev_quality_thresh', 0.45),
             bev_resolution=getattr(cfg, 'bev_resolution', 0.1),
-            bev_edge_weight=getattr(cfg, 'bev_edge_weight', 0.3)
+            bev_edge_weight=getattr(cfg, 'bev_edge_weight', 0.3),
+            bev_as_verifier_only=getattr(cfg, 'bev_as_verifier_only', False)
         )
         last = len(dataset)
         inputs = list(range(1,last,stride))
